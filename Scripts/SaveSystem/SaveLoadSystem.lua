@@ -1,9 +1,16 @@
 if Debug and Debug.beginFile then Debug.beginFile("SaveLoadSystem.lua") end
 --==================================================
 -- SaveLoadSystem.lua
--- Versioned snapshot + pluggable backends.
--- Default backend: Preload files on disk (SaveIO_Preloader).
--- Supports per-player slots: p<id>_slot<idx>.pld
+-- Versioned v1.5c 
+-- Uses:
+--   • Serializer.dumpVariable / loadVariable
+--   • Serializer.saveFile / loadFile (for real loads, sync-safe)
+--   • FileIO.Load           (for local Peek in UI)
+--
+-- Per-player slots:
+--   Animecraft\slot1.pld
+--   Animecraft\slot2.pld
+--   ...
 --
 -- CLEAR EXTENSION POINTS (search "ADD HERE"):
 --  • BuildSnapshot: add new fields to save
@@ -15,248 +22,304 @@ if not SaveLoadSystem then SaveLoadSystem = {} end
 _G.SaveLoadSystem = SaveLoadSystem
 
 do
+    --------------------------------------------------
+    -- Config
+    --------------------------------------------------
     local SCHEMA_VERSION = 1
-    local SAVE_EPOCH     = 1     -- bump to invalidate old saves on disk
-    local SAVE_SALT      = "AC1" -- for future code-based saves
+    local SAVE_EPOCH     = 1      -- bump to invalidate old saves on disk
     local BASE_DIR       = "Animecraft"
-    local DEFAULT_SLOTS  = 6
+    local DEFAULT_SLOTS  = 25
+    local EQUIP_SLOTS = {
+        "Head", "Cloak", "Amulet", "Bracers",
+        "Weapon", "Chest", "Shield",
+        "Legs", "Boots",
+        "Accessory", "Ring", "Necklace"
+    }
+
+    local CATEGORY_TO_SLOT = {
+        HEAD      = "Head",
+        CLOAK     = "Cloak",
+        AMULET    = "Amulet",
+        NECKLACE  = "Amulet",
+        BRACERS   = "Bracers",
+        HANDS     = "Bracers",
+        WEAPON    = "Weapon",
+        OFFHAND   = "Shield",
+        SHIELD    = "Shield",
+        CHEST     = "Chest",
+        LEGS      = "Legs",
+        BOOTS     = "Boots",
+        ACCESSORY = "Accessory",
+        RING      = "Ring",
+    }
+    --------------------------------------------------
+    -- Dependencies
+    --------------------------------------------------
+    local Serializer = _G.Serializer
+    local FileIO     = _G.FileIO
 
     --------------------------------------------------
-    -- Small safe codec (no quotes or backslashes)
+    -- Slot path helper
     --------------------------------------------------
-    local Codec = {}
-
-    local function enc(v)
-        if v == nil then return "" end
-        local t = type(v)
-        if t == "number" then
-            if v ~= v then return "0" end
-            return tostring(math.floor(v + 0.0))
-        elseif t == "boolean" then
-            return v and "1" or "0"
-        elseif t == "string" then
-            local s = string.gsub(v, "[^%w%._%-]", "_")
-            return s
-        elseif t == "table" then
-            local out, n = {}, 0
-            for i = 1, #v do
-                out[#out+1] = enc(v[i])
-                n = n + 1
-            end
-            if n > 0 then return table.concat(out, ",") end
-            local parts = {}
-            for k, val in pairs(v) do
-                parts[#parts+1] = enc(k) .. ":" .. enc(val)
-            end
-            return table.concat(parts, ",")
+    local function slotPath(slot)
+        local s = slot or 1
+        if s < 1 then
+            s = 1
         end
-        return ""
-    end
-
-    local function decNum(s)
-        local n = tonumber(s or "0")
-        if not n then return 0 end
-        return math.floor(n + 0.0)
-    end
-
-    local function split(str, sep)
-        local out = {}
-        if not str or str == "" then return out end
-        local pattern = "([^" .. sep .. "]+)"
-        for token in string.gmatch(str, pattern) do
-            out[#out+1] = token
+        if s > DEFAULT_SLOTS then
+            s = DEFAULT_SLOTS
         end
-        return out
-    end
-
-    function Codec.pack(tbl)
-        local parts = {}
-        local function add(k, v) parts[#parts+1] = enc(k) .. "=" .. enc(v) end
-
-        add("__ver", SCHEMA_VERSION)
-        add("epoch", SAVE_EPOCH)
-        add("heroType", tbl.heroType or 0)
-        add("zone", tbl.zone or "YEMMA")
-        add("soulEnergy", tbl.soulEnergy or 0)
-        add("soulLevel", tbl.soulLevel or 1)
-        add("soulXP", tbl.soulXP or 0)
-        add("powerLevel", tbl.powerLevel or 0)
-
-        local s = tbl.stats or {}
-        add("stats", { s.power or 0, s.defense or 0, s.speed or 0, s.crit or 0 })
-
-        local c = tbl.combat or {}
-        add("combat", {
-            c.armor or 0, c.energyResist or 0, c.dodge or 0, c.parry or 0,
-            c.block or 0, c.critChance or 0, math.floor((c.critMult or 1.5) * 1000)
-        })
-
-        add("fragments", tbl.fragments or 0)
-        -- ADD HERE: extra top-level PlayerData fields you want to persist
-        -- add("introDone", tbl.introCompleted and 1 or 0)
-
-        return table.concat(parts, ";")
-    end
-
-    function Codec.unpack(text)
-        local snap = { stats = {}, combat = {} }
-        if not text or text == "" then return snap end
-        local pairsList = split(text, ";")
-        for i = 1, #pairsList do
-            local kv = pairsList[i]
-            local eq = string.find(kv, "=", 1, true)
-            if eq then
-                local k = string.sub(kv, 1, eq - 1)
-                local v = string.sub(kv, eq + 1)
-                if k == "__ver" then
-                    snap.__ver = decNum(v)
-                elseif k == "epoch" then
-                    snap.epoch = decNum(v)
-                elseif k == "heroType" then snap.heroType = decNum(v)
-                elseif k == "zone" then snap.zone = v
-                elseif k == "soulEnergy" then snap.soulEnergy = decNum(v)
-                elseif k == "soulLevel" then snap.soulLevel = decNum(v)
-                elseif k == "soulXP" then snap.soulXP = decNum(v)
-                elseif k == "powerLevel" then snap.powerLevel = decNum(v)
-                elseif k == "stats" then
-                    local a = split(v, ",")
-                    snap.stats = {
-                        power  = decNum(a[1] or "0"),
-                        defense= decNum(a[2] or "0"),
-                        speed  = decNum(a[3] or "0"),
-                        crit   = decNum(a[4] or "0"),
-                    }
-                elseif k == "combat" then
-                    local a = split(v, ",")
-                    snap.combat = {
-                        armor        = decNum(a[1] or "0"),
-                        energyResist = decNum(a[2] or "0"),
-                        dodge        = decNum(a[3] or "0"),
-                        parry        = decNum(a[4] or "0"),
-                        block        = decNum(a[5] or "0"),
-                        critChance   = decNum(a[6] or "0"),
-                        critMult     = (decNum(a[7] or "1500") / 1000.0),
-                    }
-                elseif k == "fragments" then
-                    snap.fragments = decNum(v)
-                -- ADD HERE: parse your extra fields
-                end
-            end
-        end
-        return snap
+        -- Result: "Animecraft\slot1.pld"
+        return BASE_DIR .. "\\" .. "slot" .. tostring(s) .. ".pld"
     end
 
     --------------------------------------------------
-    -- Helpers
+    -- Small helpers
     --------------------------------------------------
-    local function ValidUnit(u) return u and GetUnitTypeId(u) ~= 0 end
+    local function ValidUnit(u)
+        return u and GetUnitTypeId(u) ~= 0
+    end
 
     local function toUnitId(v)
-        if type(v) == "number" then return v end
+        if type(v) == "number" then
+            return v
+        end
         if type(v) == "string" then
             local ok, id = pcall(FourCC, v)
-            if ok and id and id ~= 0 then return id end
+            if ok and id and id ~= 0 then
+                return id
+            end
         end
         return FourCC("H001")
     end
 
     local function readSpawnXY()
         if GameBalance then
-            if GameBalance.SPAWN then return GameBalance.SPAWN.x or 0, GameBalance.SPAWN.y or 0 end
-            if GameBalance.START_NODES and GameBalance.START_NODES.SPAWN then
-                return GameBalance.START_NODES.SPAWN.x or 0, GameBalance.START_NODES.SPAWN.y or 0
-            end
-            if GameBalance.HUB_COORDS and GameBalance.HUB_COORDS.SPAWN then
-                return GameBalance.HUB_COORDS.SPAWN.x or 0, GameBalance.HUB_COORDS.SPAWN.y or 0
+            if GameBalance.COORDS then
+                return GameBalance.COORDS.SPAWN.x or 0, GameBalance.COORDS.SPAWN.y or 0
             end
         end
         return 0, 0
     end
-
     local function PD(pid)
-        if _G.PlayerData and PlayerData.Get then return PlayerData.Get(pid) end
+        if _G.PlayerData and PlayerData.Get then
+            return PlayerData.Get(pid)
+        end
         PLAYER_DATA = PLAYER_DATA or {}
         PLAYER_DATA[pid] = PLAYER_DATA[pid] or {}
         return PLAYER_DATA[pid]
     end
 
-    --------------------------------------------------
-    -- Backend: Preload on disk
-    --------------------------------------------------
-    local function slotName(pid, slot)  -- p0_slot1
-        return "p" .. tostring(pid) .. "_slot" .. tostring(slot or 1)
+    local function upper(s)
+        if type(s) ~= "string" then return "" end
+        local res = ""
+        for i=1, string.len(s) do
+            local c = string.sub(s, i, i)
+            local b = string.byte(c)
+            if b >= 97 and b <= 122 then
+                res = res .. string.char(b - 32)
+            else
+                res = res .. c
+            end
+        end
+        return res
     end
 
-    local backend = {
-        name = "preload",
-        save = function(pid, slot, snap)
-            if not SaveIO or not SaveIO.Write then return false end
-            local text = Codec.pack(snap)
-            return SaveIO.Write(BASE_DIR, slotName(pid, slot), text)
-        end,
-        load = function(pid, slot)
-            if not SaveIO or not SaveIO.Read then return nil, "no_backend" end
-            local text = SaveIO.Read(BASE_DIR, slotName(pid, slot))
-            if not text or text == "" then return nil, "not_found" end
-            return Codec.unpack(text), nil
+    local function getItemData(itemId)
+        local DB = rawget(_G, "ItemDatabase")
+        return (DB and DB.GetData) and DB.GetData(itemId) or nil
+    end
+
+    local function resolveSlotFromCategories(catOrTbl)
+        if type(catOrTbl) == "string" then
+            return CATEGORY_TO_SLOT[upper(catOrTbl)]
+        elseif type(catOrTbl) == "table" then
+            for k, v in pairs(catOrTbl) do
+                if type(k) == "string" and v then
+                    local s = CATEGORY_TO_SLOT[upper(k)]
+                    if s then return s end
+                end
+                if type(v) == "string" then
+                    local s2 = CATEGORY_TO_SLOT[upper(v)]
+                    if s2 then return s2 end
+                end
+            end
         end
-    }
+        return nil
+    end
 
-    function SaveLoadSystem.SetBackend(b) backend = b or backend end
-
+    local function GetSlotForItem(itemId)
+        local data = getItemData(itemId)
+        if not data then
+            return nil
+        end
+        if data.slot and type(data.slot) == "string" then
+            local asUpper = upper(data.slot)
+            local mapped = CATEGORY_TO_SLOT[asUpper]
+            if mapped then return mapped end
+        end
+        if data.category then
+            local s1 = resolveSlotFromCategories(data.category)
+            if s1 then return s1 end
+        end
+        if data.categories then
+            local s2 = resolveSlotFromCategories(data.categories)
+            if s2 then return s2 end
+        end
+        return nil
+    end
     --------------------------------------------------
-    -- Module registry (future)
+    -- Module registry (systems can hook in)
     --------------------------------------------------
     local modules = {}
+
     function SaveLoadSystem.Register(name, exporterFn, importerFn)
-        if not name or name == "" then return end
+        if not name or name == "" then
+            return
+        end
         modules[name] = { export = exporterFn, import = importerFn }
     end
 
     --------------------------------------------------
-    -- Snapshot build/apply
+    -- Snapshot build / apply
     --------------------------------------------------
     function SaveLoadSystem.BuildSnapshot(pid, pd)
         pd = pd or PD(pid)
+
+        local hero = pd.hero or (PlayerHero and PlayerHero[pid])
+        local heroType
+        local heroName = ""
+
+        if ValidUnit(hero) then
+            heroType = GetUnitTypeId(hero)
+            heroName = GetUnitName(hero) or ""
+        else
+            heroType = (GameBalance and GameBalance.START_HERO_ID) or FourCC("H001")
+        end
+
         local snap = {
             __ver      = SCHEMA_VERSION,
-            heroType   = (pd.hero and ValidUnit(pd.hero)) and GetUnitTypeId(pd.hero) or (GameBalance and GameBalance.START_HERO_ID) or FourCC("H001"),
+            epoch      = SAVE_EPOCH,
+            heroType   = heroType,
+            heroName   = heroName,
             zone       = pd.zone or "YEMMA",
+
             soulEnergy = pd.soulEnergy or 0,
             soulLevel  = pd.soulLevel  or 1,
             soulXP     = pd.soulXP     or 0,
             powerLevel = pd.powerLevel or 0,
-            stats  = pd.stats  or { power=0, defense=0, speed=0, crit=0 },
-            combat = pd.combat or { armor=0, energyResist=0, dodge=0, parry=0, block=0, critChance=0, critMult=1.5 },
-            fragments   = pd.fragments   or 0,
-            ownedShards = pd.ownedShards or {},
-            teleports   = pd.teleports   or {},
+
+            stats  = pd.stats  or { power = 0, defense = 0, speed = 0, crit = 0 },
+            combat = pd.combat or {
+                armor        = 0,
+                energyResist = 0,
+                dodge        = 0,
+                parry        = 0,
+                block        = 0,
+                critChance   = 0,
+                critMult     = 1.5,
+            },
+
+            fragmentsByKind = pd.fragmentsByKind or {
+                db     = 0,
+                digi   = 0,
+                poke   = 0,
+                chakra = 0,
+            },
+
+            ownedShards  = pd.ownedShards or {},
+
+            -- match PlayerData default keys: capsuleCoins + oldZeni
+            currency = pd.currency or {
+                capsuleCoins = 0,
+                oldZeni      = 0,
+            },
+
+            resources = pd.resources or { 
+                mining      = {
+                    dragonstoneore    = 0, chakracrystals   = 0, digimetal        = 0,
+                    mysticslate       = 0, saiyancorefragments = 0, electrosand  = 0,
+                    biometal          = 0, soulstoneshards  = 0, vortexgemstone  = 0,
+                    neonite           = 0,
+                },
+                woodcutting = {
+                    digilog           = 0, chakrawood       = 0, kiroot          = 0,
+                    soulbark          = 0, firevine         = 0, elderleaf       = 0,
+                    shinobibranch     = 0, mimicsprout      = 0, digitalsap      = 0,
+                    sacredbranch      = 0,
+                },
+                herblore    = {
+                    healingfruits     = 0, mysticfern       = 0, spiritbloom     = 0,
+                    chakraherb        = 0, digiflareleaf    = 0, rebirthvine     = 0,
+                    soulflower        = 0, phoenixpetal     = 0, vitalroot       = 0,
+                    etherblossom      = 0,
+                },
+                fishing     = {
+                    spiritfish        = 0, digishimmerfish  = 0, chakraeel       = 0,
+                    dragonfin         = 0, rebirthjellyfish = 0, crystalcarp     = 0,
+                    digimantaray      = 0, saiyanseaserpent = 0, healingstarfish = 0,
+                    oceanicbubbles    = 0,
+                },
+            },
+
+            companions = pd.companions or {
+                unlocked = {},
+                activeId = nil,
+            },
+
             modules     = {},
-            extras      = {}, -- ADD HERE: other PlayerData fields
+            extras      = {},
+
+            talents            = CTT.Compile(Player(pid)),
+            inventoryequipment = InventoryService.GetEquipped(pid),
+            inventoryitems     = InventoryService.List(pid),
         }
 
-        -- ADD HERE: top-level fields (e.g. introCompleted)
-        -- snap.introCompleted = pd.introCompleted and 1 or 0
+        -- ADD HERE: top-level fields (example)
+        -- snap.introCompleted = pd.introCompleted and true or false
 
         for name, obj in pairs(modules) do
             if obj.export then
                 local ok, data = pcall(obj.export, pid, pd)
-                if ok and data ~= nil then snap.modules[name] = data end
+                if ok and data ~= nil then
+                    snap.modules[name] = data
+                end
             end
         end
+
         return snap
     end
 
     function SaveLoadSystem.ApplySnapshot(pid, snap)
-        if not snap then return false, "nil_snapshot" end
+        if not snap then
+            return false, "nil_snapshot"
+        end
+
         local p  = Player(pid)
         local pd = PD(pid)
 
         local unitId = toUnitId(snap.heroType or (GameBalance and GameBalance.START_HERO_ID) or "H001")
-        local x, y = readSpawnXY()
-        local hero = CreateUnit(p, unitId, x, y, 270.0)
+        local x, y   = readSpawnXY()
+        local hero   = CreateUnit(p, unitId, x, y, 90.00)
+
         pd.hero = hero
-        if _G.PlayerHero then PlayerHero[pid] = hero end
+        if _G.PlayerHero then
+            PlayerHero[pid] = hero
+        end
+        CustomSpellBar.BindHero(pid, hero)
+        CustomHealthBar.BindHero(pid, hero)
+        CustomHealthBar.Refresh(pid)
+        HeroStatSystem.InitializeStats(pid, hero)
+        HeroStatSystem.Recalculate(pid)
+        BuffBot.SetMainUnit(Player(pid), hero)
+        SpellUnlockSystem.Refresh(pid)
+
+        local actorData = {
+            identifier   = "heroActor", -- Unique identifier for the actor
+            interactions = {},          -- Define interactions, like being near an object
+            flags        = { radius = 500, anchor = hero }
+        }
+        ALICE_Create(hero, actorData.identifier, actorData.interactions)
 
         pd.zone       = snap.zone or pd.zone or "YEMMA"
         pd.soulEnergy = snap.soulEnergy or 0
@@ -269,18 +332,80 @@ do
         else
             pd.stats = snap.stats or pd.stats
         end
+
         if _G.PlayerData and PlayerData.SetCombat then
             PlayerData.SetCombat(pid, snap.combat)
         else
             pd.combat = snap.combat or pd.combat
         end
 
-        pd.fragments   = snap.fragments   or 0
-        pd.ownedShards = snap.ownedShards or {}
-        pd.teleports   = snap.teleports   or {}
+        if GetUnitTypeId(hero) == FourCC("H001") then
+            CTT.SetTrees(Player(pid), "LostSoul")
+            CTT.LoadBuild(Player(pid), snap.talents)
+        end
 
-        -- ADD HERE: apply extra fields
-        -- pd.introCompleted = (snap.introCompleted == 1)
+        InventoryService.ensure(pid)
+
+        -- Step 1: Load inventory items (add them to inventory)
+        local inventoryData = snap.inventoryitems or {}
+        local equipData     = snap.inventoryequipment or {}
+
+        -- Equip items first
+        for slot, itemId in pairs(equipData) do
+            if itemId then
+                local slotName = GetSlotForItem(slot)      -- Convert UI slot name to internal slot name (if needed)
+                local item     = InventoryService.Add(pid, itemId) -- Add item to inventory first
+                local equipSuccess = InventoryService.Equip(pid, item)
+                if equipSuccess then
+                    -- success
+                else
+                    -- failed equip, ignore silently for now
+                end
+            end
+        end
+
+        -- Then fill bag with remaining items
+        for slot, itemId in pairs(inventoryData) do
+            if itemId > 0 then
+                local slotName = GetSlotForItem(slot)      -- Convert UI slot name to internal slot name (if needed)
+                local item     = InventoryService.Add(pid, itemId)
+                if item then
+                    -- success add
+                else
+                    -- failed add, ignore silently
+                end
+            end
+        end
+
+        -- NOW apply meta progression mirrors after inventory setup
+        pd.fragmentsByKind = snap.fragmentsByKind or {
+            db     = 0,
+            digi   = 0,
+            poke   = 0,
+            chakra = 0,
+        }
+
+        pd.ownedShards = snap.ownedShards or {}
+
+        pd.currency = snap.currency or {
+            capsuleCoins = 0,
+            oldZeni      = 0,
+        }
+
+        pd.resources = snap.resources or pd.resources or {
+            mining      = {},
+            woodcutting = {},
+            herblore    = {},
+            fishing     = {},
+        }
+
+        pd.companions = snap.companions or pd.companions or {
+            unlocked = {},
+            activeId = nil,
+        }
+
+        -- ADD HERE: apply extra fields back into PlayerData
+        -- pd.introCompleted = snap.introCompleted and true or false
 
         for name, obj in pairs(modules) do
             if obj.import and snap.modules and snap.modules[name] then
@@ -291,35 +416,176 @@ do
         if GetLocalPlayer() == p then
             PanCameraToTimed(x, y, 0.30)
             ClearSelection()
-            if hero and GetUnitTypeId(hero) ~= 0 then SelectUnit(hero, true) end
+            if hero and GetUnitTypeId(hero) ~= 0 then
+                SelectUnit(hero, true)
+            end
         end
 
         if ProcBus and ProcBus.Emit then
             ProcBus.Emit("OnHeroCreated", { pid = pid, unit = hero })
         end
+
         return true, nil
     end
 
     --------------------------------------------------
-    -- Public Save / Load (with epoch gate)
+    -- Peek helper (for UI only)
+    -- Reads a single slot from disk on the local player and decodes it.
+    -- Does NOT touch game state; safe for PlayerMenu_SaveModule.
+    --------------------------------------------------
+    local function decodeSnapshotFromText(text)
+        if not text or text == "" then
+            return nil
+        end
+
+        if not Serializer or not Serializer.loadVariable then
+            return nil
+        end
+
+        local prefix = Serializer.TEXT_PREFIX or ""
+        local len    = string.len(text)
+
+        if prefix ~= "" then
+            local plen = string.len(prefix)
+            if len <= plen + 4 then
+                return nil
+            end
+            if string.sub(text, 1, plen) ~= prefix then
+                return nil
+            end
+            text = string.sub(text, plen + 1)
+            len  = string.len(text)
+        end
+
+        -- First 4 bytes are checksum, as added by Serializer.saveFile
+        if len <= 4 then
+            return nil
+        end
+        text = string.sub(text, 5)
+
+        local val = Serializer.loadVariable(text)
+        if type(val) ~= "table" then
+            return nil
+        end
+        return val
+    end
+
+    function SaveLoadSystem.Peek(pid, slot)
+        if not FileIO or not FileIO.Load then
+            return nil
+        end
+
+        local p = Player(pid)
+        local path = slotPath(slot)
+
+        local raw = nil
+        -- Local-only disk read so each player sees their own saves.
+        if GetLocalPlayer() == p then
+            raw = FileIO.Load(path)
+        end
+
+        -- Other players will see raw as nil; Peek is mainly used for UI gated
+        -- by GetLocalPlayer in your menus, so this is fine.
+        if not raw or raw == "" then
+            return nil
+        end
+
+        local snap = decodeSnapshotFromText(raw)
+        if not snap then
+            return nil
+        end
+
+        -- Epoch guard for preview: treat mismatched saves as "no data"
+        if (snap.epoch or 0) ~= SAVE_EPOCH then
+            return nil
+        end
+
+        return snap
+    end
+
+    --------------------------------------------------
+    -- Public Save / Load (using Serializer.saveFile / loadFile)
     --------------------------------------------------
     function SaveLoadSystem.Save(pid, pd, slot)
+        if not Serializer or not Serializer.saveFile or not FileIO then
+            return false, "serializer_missing"
+        end
+
         pd = pd or PD(pid)
         local snap = SaveLoadSystem.BuildSnapshot(pid, pd)
-        local ok = backend.save(pid, slot or 1, snap)
-        return ok and true or false, ok and nil or "backend_save_error"
+        local path = slotPath(slot)
+
+        local p = Player(pid)
+        local ok = Serializer.saveFile(p, snap, path, nil)
+
+        if not ok then
+            if GetLocalPlayer() == p then
+                DisplayTextToPlayer(p, 0, 0, "Save failed for " .. path)
+            end
+            return false, "save_failed"
+        end
+
+        if GetLocalPlayer() == p then
+            DisplayTextToPlayer(p, 0, 0, "Saved to " .. path)
+        end
+
+        return true, nil
     end
 
     function SaveLoadSystem.Load(pid, slot)
-        local snap, err = backend.load(pid, slot or 1)
-        if not snap then return false, err or "not_found" end
-
-        if (snap.epoch or 0) ~= SAVE_EPOCH then
-            return false, "epoch_mismatch"
+        if not Serializer or not Serializer.loadFile or not FileIO then
+            return false, "serializer_missing"
         end
 
-        local ok, aerr = SaveLoadSystem.ApplySnapshot(pid, snap)
-        return ok, aerr
+        local p    = Player(pid)
+        local path = slotPath(slot)
+
+        local function onLoaded(loaded, err)
+            -- loaded is either a table or nil
+            if err and err ~= "" then
+                if GetLocalPlayer() == p then
+                    DisplayTextToPlayer(p, 0, 0, "Load error: " .. err)
+                end
+                return
+            end
+
+            if not loaded then
+                if GetLocalPlayer() == p then
+                    DisplayTextToPlayer(p, 0, 0, "No data in this slot.")
+                end
+                return
+            end
+
+            if type(loaded) ~= "table" then
+                if GetLocalPlayer() == p then
+                    DisplayTextToPlayer(p, 0, 0, "Invalid save data.")
+                end
+                return
+            end
+
+            if (loaded.epoch or 0) ~= SAVE_EPOCH then
+                if GetLocalPlayer() == p then
+                    DisplayTextToPlayer(p, 0, 0, "Save is from an old version.")
+                end
+                return
+            end
+
+            SaveLoadSystem.ApplySnapshot(pid, loaded)
+        end
+
+        -- Kicks off the sync-safe load via SyncStream internally.
+        -- Return message is only for immediate setup errors.
+        local msg = Serializer.loadFile(p, path, onLoaded)
+
+        if msg and msg ~= "" then
+            if GetLocalPlayer() == p then
+                DisplayTextToPlayer(p, 0, 0, "Load error: " .. msg)
+            end
+            return false, msg
+        end
+
+        -- Actual success / failure is handled inside the callback.
+        return true, nil
     end
 
     --------------------------------------------------
@@ -337,9 +603,15 @@ do
 
     function SaveLoadSystem.WipeAll(pid, slots)
         local count = slots or DEFAULT_SLOTS
+        local p = Player(pid)
+        if not FileIO or not FileIO.Save then
+            return
+        end
+
         for i = 1, count do
-            if SaveIO and SaveIO.Write then
-                SaveIO.Write(BASE_DIR, "p" .. tostring(pid) .. "_slot" .. tostring(i), "")
+            local path = slotPath(i)
+            if GetLocalPlayer() == p then
+                FileIO.Save(path, "")
             end
         end
     end

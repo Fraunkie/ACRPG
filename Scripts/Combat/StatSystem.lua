@@ -499,19 +499,14 @@ do
     --------------------------------------------------
     -- INIT
     --------------------------------------------------
-    local function InitializeStatSystem()
-        debugPrint("StatSystem ready (merged, BJ-free, PD-sync)")
-    end
+
 
     if OnInit and OnInit.final then
         OnInit.final(function()
             TimerStart(CreateTimer(), 1.0, false, function()
-                InitializeStatSystem()
                 DestroyTimer(GetExpiredTimer())
             end)
         end)
-    else
-        InitializeStatSystem()
     end
 end
 

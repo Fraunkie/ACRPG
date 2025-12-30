@@ -31,7 +31,7 @@ do
   local DEL_BTN_HEIGHT   = 0.03
   local DEL_BTN_TEX      = "ui\\Button.blp" -- simple black panel
 
-  local GRID_ROWS, GRID_COLS = 4, 6
+  local GRID_ROWS, GRID_COLS = 5, 6
   local SLOT_W,   SLOT_H     = 0.028, 0.028
   local GAP                  = 0.006
 

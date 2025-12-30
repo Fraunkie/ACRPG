@@ -279,6 +279,7 @@ do
     end
     local function onN(pid, isDown)
         if not isDown or not okToFire(pid, OSKEY_N) then return end
+        if PlayerData.GetHero(pid) == nil then return end
         if not CTT.IsOpened(Player(pid)) then 
             CTT.Show(Player(pid), true)
             PlayerData.SetUIFocus(pid, true)

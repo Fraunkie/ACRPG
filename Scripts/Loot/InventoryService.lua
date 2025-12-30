@@ -312,6 +312,9 @@ end
         for _, slot in ipairs(EQUIP_SLOTS) do local id = t.equip[slot]; if id then statApply(pid, slot, id) end end
     end
 
+    function InventoryService.ensure(pid)
+        ensure(pid)
+    end
     OnInit.final(function()
         if rawget(_G, "InitBroker") and InitBroker.SystemReady then
             InitBroker.SystemReady("InventoryService")

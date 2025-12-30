@@ -28,7 +28,7 @@ do
     CTT.RegisterTalent(data)                                Registers a talent from the data provided in the data table. The recognized fields for data table are
                                                             fourCC, name, icon, tooltip, tree, column, row, maxPoints, callback, requirement, and values.
                                                             For details, see hiveworkshop resource page.
-    CTT.SetTrees(who, ...)                                  Sets the talent trees for the specified player to the provided list. The talent trees will be arranged
+    c                                  Sets the talent trees for the specified player to the provided list. The talent trees will be arranged
                                                             according to their order in the arguments.
     CTT.AddTrees(who, ...)                                  Adds the provided list of talent trees to the talents trees of the specified player. The talent trees
                                                             will be arranged according to their order in the arguments.

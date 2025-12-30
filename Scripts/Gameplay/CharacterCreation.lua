@@ -84,7 +84,7 @@ end
             print("[Create] pid " .. pid .. " unitId " .. tostring(unitId) .. " x " .. tostring(spawnX) .. " y " .. tostring(spawnY))
         end
 
-        local hero = CreateUnit(Player(pid), unitId, spawnX, spawnY, 270.0)
+        local hero = CreateUnit(Player(pid), unitId, spawnX, spawnY, 90.00)
         pd.hero = hero
         if _G.PlayerHero then PlayerHero[pid] = hero end
         pd.isInitialized     = true
